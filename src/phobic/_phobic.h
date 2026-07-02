@@ -109,14 +109,14 @@ void phobic_query_fixed_batch(const phobic_phf *phf,
 void   phobic_free(phobic_phf *phf);
 double phobic_bits_per_key(const phobic_phf *phf);
 
-/* Wire format v3.
+/* Wire format v4.
  *
  * phobic_serialize(phf, NULL, 0)  returns the byte size needed.
  * phobic_serialize(phf, buf, n)   writes the blob if n is large enough,
  *                                  returns the number of bytes written or 0 on error.
  *
  * phobic_deserialize(buf, n)      returns a freshly-allocated phobic_phf or NULL.
- *                                  Magic check: first 4 bytes must equal "PHF3" on the wire.
+ *                                  Magic check: first 4 bytes must equal "PHF4" on the wire.
  */
 size_t       phobic_serialize(const phobic_phf *phf, uint8_t *buf, size_t buf_len);
 phobic_phf  *phobic_deserialize(const uint8_t *buf, size_t buf_len);

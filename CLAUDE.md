@@ -11,7 +11,7 @@ A perfect hash function maps a known set of *n* keys to distinct integers in `[0
 Scope is deliberately narrow:
 
 - **In scope**: very-large-N builds, parameterised `load_factor`, parallel construction, parallel batch query, a portable mmap-friendly wire format.
-- **Out of scope** (lives elsewhere): membership testing, fingerprints, Bloom filters, value retrieval, Bloomier maps, cipher-map plumbing, approximate / non-perfect modes. If a request adds any of those, push back or build it as a sibling package. The sibling research repo is `maph`.
+- **Out of scope** (lives elsewhere): membership testing, fingerprints, Bloom filters, value retrieval, Bloomier maps, cipher-map plumbing, approximate / non-perfect modes. If a request adds any of those, push back or build it as a sibling package. The sibling research repo is `lapidary` (formerly `maph`).
 
 ## Build & Development
 
@@ -42,15 +42,15 @@ Before reconstructing context from scratch, check whether the answer already liv
 
 - **`README.md`**: the user-facing surface. Install steps, the `phobic.build` knob table, performance numbers (12-core machine, 16-byte uniform keys), wire format summary, cross-process transport example, "what phobic explicitly is not". Treat its API examples as authoritative for what users see; this CLAUDE.md explains the *internals* that README deliberately hides.
 - **`MIGRATION.md`**: the canonical 0.2.x to 0.3.x delta. Rename table, `alpha` to `load_factor` conversion (`load_factor = 1 / (1 + alpha)`), retired methods (`build_partitioned`, `build_with_slots`, `strict`, `PartitionedPHF`, `phf.is_perfect`, `phf.collisions`, `phf.shards`). When a user mentions any pre-0.3 API, point them at `MIGRATION.md` rather than reconstructing the story.
-- **`src/phobic/_phobic.h`**: the C ABI contract. Defines `phobic_phf`, `phobic_build_opts`, `phobic_build_diag`, the function signatures, and the wire format size constants. Read this before changing any C internals; the field order in `phobic_phf` is load-bearing for the per-shard parallel arrays layout.
-- **`MANIFEST.in`**: a one-line file that ships `src/phobic/*.h` in the sdist. Without it, sdist installs compile-fail because `_phobic.h` is `#include`d but is not a "source" file from setuptools' perspective. Don't delete.
+- **`src/phobic/_phobic.h`**: the C ABI contract. Defines `phobic_phf`, `phobic_build_opts`, `phobic_build_diag`, and the function signatures; the wire format size constants (`WIRE_GLOBAL_HEADER_SIZE`, `WIRE_SHARD_DESC_SIZE`, `WIRE_TAIL_PAD`) live in `_phobic.c`. Read this before changing any C internals; the field order in `phobic_phf` is load-bearing for the per-shard parallel arrays layout.
+- **`MANIFEST.in`**: ships `src/phobic/*.h` in the sdist (a single `include` directive). Without it, sdist installs compile-fail because `_phobic.h` is `#include`d but is not a "source" file from setuptools' perspective. Don't delete.
 - **`demo.ipynb`**: predates 0.3.0; uses the 0.2.x `alpha` / `PartitionedPHF` API. Stale; do not treat as a reference. Either rebuild it or ignore.
 
 ## Architecture
 
 Three layers: **C core** (multi-shard, pthread) -> **C extension glue** -> **Python wrapper** (single class, single builder, single deserialiser).
 
-There is exactly one type (`PHF`), one build function (`build`), one deserialiser (`from_bytes`), one wire format (magic `b"PHF3"`). The pre-0.3.0 design had a separate `PartitionedPHF` and a Python-level `partitioned.py` orchestrator; both were folded into the C core in 0.3.0.
+There is exactly one type (`PHF`), one build function (`build`), one deserialiser (`from_bytes`), one wire format (magic `b"PHF4"`). The pre-0.3.0 design had a separate `PartitionedPHF` and a Python-level `partitioned.py` orchestrator; both were folded into the C core in 0.3.0.
 
 ### C Core (`src/phobic/_phobic.c` + `_phobic.h`)
 
@@ -105,7 +105,7 @@ Thin Python-to-C glue. `phobic_phf*` lives in a `PyCapsule` whose destructor cal
 
 `PHF` class wraps the capsule handle. `build()` encodes str keys to UTF-8 bytes, validates `load_factor` is in `(0, 1]`, validates `seed` / `bucket_size` / `num_shards` / `num_threads` ranges, and forwards to the C `_build`. `from_bytes(data)` normalises bytes-like input to `bytes` (the C deserialiser rejects bytearray/memoryview), then dispatches to `PHF.from_bytes`.
 
-The key normalisation in `build()` deliberately avoids the redundant `bytes(k)` copy when `k` is already `bytes`: the comprehension is `k if isinstance(k, bytes) else k.encode('utf-8') if isinstance(k, str) else bytes(k)`. At 10M keys this saves ~1.9s of unnecessary allocation. Do not "simplify" it back to a uniform `bytes(k)` call.
+The key normalisation in `build()` deliberately avoids the redundant `bytes(k)` copy when `k` is already `bytes`: the comprehension is `k if isinstance(k, bytes) else k.encode('utf-8') if isinstance(k, str) else bytes(k) if isinstance(k, (bytearray, memoryview)) else _reject_key(k)`. At 10M keys this saves ~1.9s of unnecessary allocation. Do not "simplify" it back to a uniform `bytes(k)` call.
 
 `assume_unique=False` (default) runs an `O(N) set(raw)` uniqueness check before the C call. At 10M keys that check is ~2s of single-threaded Python. Callers that already know their keys are unique by construction (e.g. cipher-maps, where keys are HMAC-SHA256 outputs) should pass `assume_unique=True`. If duplicates are present anyway, the C build will either fail with a confusing diagnostic or produce a non-PHF; that is the caller's responsibility, documented in the docstring.
 
@@ -119,14 +119,14 @@ The key normalisation in `build()` deliberately avoids the redundant `bytes(k)` 
 - **Always strict**: a non-perfect "PHF" is a category error. Build raises with diagnostics on failure; users tune and retry.
 - **Strict MPHF**: at `load_factor == 1.0` the per-shard retry loop varies only the seed; it never relaxes the effective load factor (the `LF_BUMP` widening in `build_one_shard` is gated to `load_factor < 1.0`). So a successful MPHF build has `range_size == num_keys` exactly, or it raises. For `load_factor < 1.0`, retries still relax the factor slightly to rescue hard shards (the user asked for a target, not minimality). Do not re-enable the bump for `1.0`: it silently produced non-minimal "MPHFs".
 - **Total query function**: `phobic_query` guards the empty-shard case (`num_buckets==0 || range==0`) and returns slot `0` (always valid for a non-empty build) instead of dividing by zero. Empty shards are reachable only by stranger keys (every built key lands in a non-empty shard) and by explicit `num_shards >> N`; the guard upholds the "arbitrary valid slot for unknown keys" contract without touching the wire format.
-- **`uint16_t` pilots**: max 65535 candidates per bucket. Caps storage at 2 bytes/bucket. Bucket size ~14 is the empirical "always solvable" line; larger buckets exhaust the pilot space.
+- **`uint16_t` pilots**: 65536 pilot candidates per bucket (values 0 to 65535). Caps storage at 2 bytes/bucket. Bucket size ~14 is the empirical "always solvable" line; larger buckets exhaust the pilot space.
 - **Per-shard retry**: each shard has its own retry budget (`max_retries`). One failing shard does not invalidate already-built shards in the parallel path; it does fail the whole build (no partial output).
 - **Mmap-pre-paid wire format**: absolute pilot offsets, fixed-size descriptors. Costs ~24 bytes per blob; enables `from_file` later without breaking the format.
 - **No membership test**: querying a key not in the build set returns an arbitrary valid slot. This is the contract; phobic does not promise to detect strangers.
 
 ## Test Layout
 
-- `tests/test_phobic.py` (71 fast tests): core API, load_factor semantics + validation, num_shards (auto/explicit), num_threads determinism, bucket_size, seed reproducibility, build-failure diagnostic message, wire format magic (`PHF4`) + truncation + alignment + old-`PHF3`-rejection, equality/copy/`__reduce__`, `assume_unique` opt-out behaviour, `__hash__ is None` (unhashable contract), distribution robustness across 4 key shapes, concurrent thread-safety, empty-shard stranger-query robustness (no SIGFPE), deserialize rejection of malformed-but-plausible blobs (zero range/buckets, overflowing pilot offset), key-domain consistency across `build`/`lookup`/`__getitem__`, strict-MPHF minimality on the success path, and `lookup_fixed` (numpy bulk path) correctness + validation. One slow MPHF strict-fail regression lives here too (`@pytest.mark.slow`).
+- `tests/test_phobic.py` (72 fast tests): core API, load_factor semantics + validation, num_shards (auto/explicit), num_threads determinism, bucket_size, seed reproducibility, build-failure diagnostic message, wire format magic (`PHF4`) + truncation + alignment + old-`PHF3`-rejection, equality/copy/`__reduce__`, `assume_unique` opt-out behaviour, `__hash__ is None` (unhashable contract), distribution robustness across 4 key shapes, concurrent thread-safety, empty-shard stranger-query robustness (no SIGFPE), deserialize rejection of malformed-but-plausible blobs (zero range/buckets, overflowing pilot offset), key-domain consistency across `build`/`lookup`/`__getitem__`, strict-MPHF minimality on the success path, and `lookup_fixed` (numpy bulk path) correctness + validation. One slow MPHF strict-fail regression lives here too (`@pytest.mark.slow`).
 - `tests/test_scale.py` (3 tests, all `@pytest.mark.slow`): builds at 1M and 10M, serialisation round-trip at 1M.
 - Slow suite total: 4 tests (`pytest -m slow`).
 
